@@ -147,6 +147,7 @@ type fakePlay struct {
 	tracksList           *fakeResponse  // when set, the tracks list answers with it
 	inserts              int
 	uploads              int
+	uploadPaths          []string // relative to the edit, e.g. "apks/42/deobfuscationFiles/proguard"
 	validates            int
 	commits              []url.Values
 	trackUpdates         []androidpublisher.Track
@@ -198,6 +199,7 @@ func (f *fakePlay) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(editBody))
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload"+fakeEditsPath+"/edit-1/"):
 		f.uploads++
+		f.uploadPaths = append(f.uploadPaths, strings.TrimPrefix(r.URL.Path, "/upload"+fakeEditsPath+"/edit-1/"))
 		if i := f.uploads - 1; i < len(f.uploadResponses) {
 			w.WriteHeader(f.uploadResponses[i].status)
 			_, _ = w.Write([]byte(f.uploadResponses[i].body))
@@ -280,6 +282,34 @@ func TestDeployCommitsOnce(t *testing.T) {
 	require.Equal(t, []int64{42}, []int64(play.trackUpdates[0].Releases[0].VersionCodes))
 	require.Len(t, play.commits, 1)
 	require.Equal(t, "false", play.commits[0].Get("changesNotSentForReview"))
+}
+
+func TestDeployUploadsTheMappingAndNativeSymbolsForTheUploadedVersion(t *testing.T) {
+	play := newFakePlay(t)
+	configs := testConfigs(t)
+	configs.MappingFile = filepath.Join(t.TempDir(), "mapping.txt")
+	require.NoError(t, os.WriteFile(configs.MappingFile, []byte("not really a mapping"), 0o600))
+	configs.NativeSymbolsFile = filepath.Join(t.TempDir(), "native-debug-symbols.zip")
+	require.NoError(t, os.WriteFile(configs.NativeSymbolsFile, []byte("not really a zip"), 0o600))
+
+	require.NoError(t, NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs))
+
+	require.Equal(t, []string{"apks", "apks/42/deobfuscationFiles/proguard", "apks/42/deobfuscationFiles/nativeCode"}, play.uploadPaths)
+	require.Len(t, play.commits, 1)
+}
+
+func TestDeployFailsWhenTheNativeSymbolsUploadIsRefused(t *testing.T) {
+	play := newFakePlay(t)
+	play.uploadResponses = []fakeResponse{{status: http.StatusOK, body: `{"versionCode":42}`}, serverError}
+	configs := testConfigs(t)
+	configs.NativeSymbolsFile = filepath.Join(t.TempDir(), "native-debug-symbols.zip")
+	require.NoError(t, os.WriteFile(configs.NativeSymbolsFile, []byte("not really a zip"), 0o600))
+
+	err := NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs)
+
+	require.ErrorContains(t, err, "failed to upload native symbols file")
+	require.Empty(t, play.trackUpdates)
+	require.Empty(t, play.commits)
 }
 
 func TestDeployDryRunValidatesInsteadOfCommitting(t *testing.T) {
