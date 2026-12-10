@@ -349,9 +349,8 @@ func (p *Publisher) validateEdit(editsService *androidpublisher.EditsService, co
 	return nil
 }
 
-// commitWithRetries commits the edit. If Google Play cannot send the changes for review automatically, it commits the
-// same edit once more without sending for review (retry_without_sending_to_review); a refused commit leaves the edit
-// valid. A commit refused because an earlier submission is in review returns the error with what to do about it
+// commitWithRetries commits the edit, once more without sending for review if needed (commitOrRetryWithoutReview); a
+// refused commit leaves the edit valid. A commit refused because an earlier submission is in review returns the error with what to do about it
 // (changes_in_review_behavior: fail), or is followed by an upload of only the build (upload_build_only).
 func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsService, service *androidpublisher.Service, configs Configs, appEdit *androidpublisher.AppEdit) error {
 	switch configs.ChangesInReviewBehavior {
@@ -362,17 +361,7 @@ func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsServic
 		fmt.Println()
 		p.logger.Printf("A review in progress is not cancelled: only the build is uploaded, without a release, if Google Play is still reviewing an earlier submission.")
 	}
-	changesNotSentForReview := false
-	err := p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
-	if isChangesNotSentForReviewRequired(err) {
-		if !configs.RetryWithoutSendingToReview {
-			return hintedError{err: err, hint: changesNotSentForReviewHint}
-		}
-		p.logger.Warnf("%s", errorutil.FormattedError(err))
-		p.logger.Warnf("Google Play does not send this app's changes for review automatically. Committing again without sending for review; send the changes for review from the Google Play Console once the Step finishes.")
-		changesNotSentForReview = true
-		err = p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
-	}
+	changesNotSentForReview, err := p.commitOrRetryWithoutReview(editsService, configs, appEdit, false)
 	if !isChangesAlreadyInReview(err) {
 		return err
 	}
@@ -380,6 +369,22 @@ func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsServic
 		return hintedError{err: err, hint: changesAlreadyInReviewHint}
 	}
 	return p.commitBuildOnly(editsService, service, configs, changesNotSentForReview, err)
+}
+
+// commitOrRetryWithoutReview commits the edit. If Google Play cannot send the changes for review automatically, it
+// commits the same edit once more without sending for review (retry_without_sending_to_review), or returns the error
+// with what to do about it. It reports whether the last commit was made without sending for review.
+func (p *Publisher) commitOrRetryWithoutReview(editsService *androidpublisher.EditsService, configs Configs, appEdit *androidpublisher.AppEdit, changesNotSentForReview bool) (bool, error) {
+	err := p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
+	if changesNotSentForReview || !isChangesNotSentForReviewRequired(err) {
+		return changesNotSentForReview, err
+	}
+	if !configs.RetryWithoutSendingToReview {
+		return false, hintedError{err: err, hint: changesNotSentForReviewHint}
+	}
+	p.logger.Warnf("%s", errorutil.FormattedError(err))
+	p.logger.Warnf("Google Play does not send this app's changes for review automatically. Committing again without sending for review; send the changes for review from the Google Play Console once the Step finishes.")
+	return true, p.commitEdit(editsService, configs, appEdit, true)
 }
 
 // commitBuildOnly uploads the apps once more, in a new edit that does not touch any track, and commits it, after
@@ -402,7 +407,9 @@ func (p *Publisher) commitBuildOnly(editsService *androidpublisher.EditsService,
 		return uploadError{err: err}
 	}
 
-	err = p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
+	// Google Play may refuse the first edit as in review before it looks at how the changes are sent for review, so
+	// the new edit gets the retry without sending for review too.
+	_, err = p.commitOrRetryWithoutReview(editsService, configs, appEdit, changesNotSentForReview)
 	if isChangesAlreadyInReview(err) {
 		return hintedError{err: err, hint: buildOnlyRefusedHint}
 	}

@@ -545,6 +545,34 @@ func TestDeployRetriesWithoutSendingToReviewThenUploadsOnlyTheBuild(t *testing.T
 	require.Equal(t, "ERROR_IF_IN_REVIEW", play.commits[2].Get("changesInReviewBehavior"))
 }
 
+func TestDeployRetriesTheUploadOfOnlyTheBuildWithoutSendingToReview(t *testing.T) {
+	// Google Play refuses the first edit as in review before it says the changes cannot be sent for review.
+	play := newFakePlay(t, commitInReview, commitManualReview, commitOK)
+	configs := testConfigs(t)
+	configs.RetryWithoutSendingToReview = true
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	require.NoError(t, NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs))
+
+	require.Equal(t, []string{"edit-1", "edit-2", "edit-2"}, play.commitEdits, "the retry reuses the second edit")
+	require.Equal(t, []string{"edit-1", "edit-2"}, play.uploadEdits)
+	require.Equal(t, "false", play.commits[1].Get("changesNotSentForReview"))
+	require.Equal(t, "true", play.commits[2].Get("changesNotSentForReview"))
+	require.Equal(t, "ERROR_IF_IN_REVIEW", play.commits[2].Get("changesInReviewBehavior"))
+}
+
+func TestDeployFailsWithoutRetryWhenTheUploadOfOnlyTheBuildCannotBeSentForReview(t *testing.T) {
+	play := newFakePlay(t, commitInReview, commitManualReview)
+	configs := testConfigs(t)
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	err := NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs)
+
+	require.ErrorContains(t, err, "Changes cannot be sent for review automatically.")
+	require.Equal(t, changesNotSentForReviewHint, hint(err))
+	require.Equal(t, []string{"edit-1", "edit-2"}, play.commitEdits)
+}
+
 func TestDeployReportsAFailureReasonOnlyWhenTheUploadFails(t *testing.T) {
 	versionCodeUsed := fakeResponse{status: http.StatusForbidden, body: `{"error":{"code":403,"message":"Version code 42 has already been used.","status":"PERMISSION_DENIED"}}`}
 
