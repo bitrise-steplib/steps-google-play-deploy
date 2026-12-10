@@ -188,7 +188,7 @@ inputs:
 
       - `cancel_and_resubmit`: Google Play cancels the review in progress and reviews all pending changes together, so the review starts over. This is Google Play's default.
       - `fail`: the Step fails without committing the changes, and the review in progress continues. Run the Step again after the review is complete, or cancel the review in the Google Play Console.
-      - `upload_build_only`: the Step uploads only the build instead, without assigning it to the track and without creating a release, and the review in progress continues. Create the release with the uploaded build in the Google Play Console after the review is complete. The Step uploads the build a second time for this, in a new edit. The Step fails if no `track` is set, or if Google Play refuses the upload of only the build too.
+      - `upload_build_only`: the Step uploads only the build instead, without assigning it to the track and without creating a release, and the review in progress continues. Create the release with the uploaded build in the Google Play Console after the review is complete. The Step uploads the build a second time for this, in a new edit. The Step fails if Google Play refuses the upload of only the build too.
 
       The input has no effect when no review is in progress. A dry run does not check whether a review is in progress.
     is_required: true

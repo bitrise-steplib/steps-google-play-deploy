@@ -510,7 +510,7 @@ func TestDeployDoesNotFallBackToAnUploadOfOnlyTheBuild(t *testing.T) {
 		wantHint string
 	}{
 		{"fail", changesInReviewFail, "internal", commitInReview, changesAlreadyInReviewHint},
-		{"no track, the deploy uploads only the build already", changesInReviewUploadBuildOnly, "", commitInReview, buildOnlyAlreadyHint},
+		{"no track, the refused edit had only the build already", changesInReviewUploadBuildOnly, "", commitInReview, buildOnlyRefusedHint},
 		{"another commit error", changesInReviewUploadBuildOnly, "internal", serverError, internalServerErrorHint},
 	}
 	for _, tt := range tests {

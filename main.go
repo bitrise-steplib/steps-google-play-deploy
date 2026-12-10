@@ -43,16 +43,10 @@ const changesAlreadyInReviewHint = "Google Play is still reviewing an earlier su
 	"To cancel the review and submit the new changes instead, set 'Behavior when a review is in progress' (changes_in_review_behavior) to cancel_and_resubmit; " +
 	"to upload only the build instead, set it to upload_build_only."
 
-// waitOrCancelReview is what to do when the review in progress blocks the commit and upload_build_only cannot help.
-const waitOrCancelReview = "Run the Step again after the review is complete, or cancel the review in the Google Play Console."
-
-const buildOnlyAlreadyHint = "Google Play is still reviewing an earlier submission of this app, so nothing was committed and the review continues. " +
-	"No 'Track' (track) is set, so the Step uploads only the build already and has nothing to fall back to. " + waitOrCancelReview
-
 // Google Play does not document whether a build can be committed without a release while a review is in progress. That
 // commit is sent with ERROR_IF_IN_REVIEW too, so a refusal leaves the review untouched.
-const buildOnlyRefusedHint = "Google Play is still reviewing an earlier submission of this app and refused the upload of only the build too, so nothing was committed and the review continues. " +
-	waitOrCancelReview
+const buildOnlyRefusedHint = "Google Play is still reviewing an earlier submission of this app and refused the upload of only the build, so nothing was committed and the review continues. " +
+	"Run the Step again after the review is complete, or cancel the review in the Google Play Console."
 
 // targetSDKTooLowError is Google Play's refusal of an artifact that targets an API level below its current minimum.
 // The number Google Play appends is the artifact's version code, not an API level.
@@ -393,8 +387,9 @@ func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsServic
 // new edit and the second upload; the refused edit was never committed, so its version codes are free. The commit
 // still sends ERROR_IF_IN_REVIEW, so this never cancels the review in progress.
 func (p *Publisher) commitBuildOnly(editsService *androidpublisher.EditsService, service *androidpublisher.Service, configs Configs, changesNotSentForReview bool, inReviewErr error) error {
+	// Without a track the refused edit had only the build already, so a second one would be refused the same way.
 	if strings.TrimSpace(configs.Track) == "" {
-		return hintedError{err: inReviewErr, hint: buildOnlyAlreadyHint}
+		return hintedError{err: inReviewErr, hint: buildOnlyRefusedHint}
 	}
 
 	p.logger.Warnf("%s", errorutil.FormattedError(inReviewErr))
