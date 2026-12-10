@@ -25,9 +25,12 @@ const internalServerError = "googleapi: Error 500"
 const changesNotSentForReviewHint = "Google Play does not send this app's changes for review automatically, so nothing was committed. " +
 	"Set retry_without_sending_to_review to true to commit without sending for review, then send the changes for review from the Google Play Console."
 
-// changesInReviewFail is the changes_in_review_behavior value that leaves a review in progress untouched. The default,
-// cancel_and_resubmit, is Google Play's default too, so the Step does not send it.
-const changesInReviewFail = "fail"
+// changesInReviewFail and changesInReviewUploadBuildOnly are the changes_in_review_behavior values that leave a review
+// in progress untouched. The default, cancel_and_resubmit, is Google Play's default too, so the Step does not send it.
+const (
+	changesInReviewFail            = "fail"
+	changesInReviewUploadBuildOnly = "upload_build_only"
+)
 
 // changesAlreadyInReviewReason is the error reason Google Play returns to a commit sent with
 // changesInReviewBehavior=ERROR_IF_IN_REVIEW while an earlier submission of the app is in review.
@@ -37,7 +40,19 @@ const errorInfoType = "type.googleapis.com/google.rpc.ErrorInfo"
 
 const changesAlreadyInReviewHint = "Google Play is still reviewing an earlier submission of this app, so nothing was committed and the review continues. " +
 	"Run the Step again after the review is complete, or cancel the review in the Google Play Console. " +
-	"To cancel the review and submit the new changes instead, set 'Behavior when a review is in progress' (changes_in_review_behavior) to cancel_and_resubmit."
+	"To cancel the review and submit the new changes instead, set 'Behavior when a review is in progress' (changes_in_review_behavior) to cancel_and_resubmit; " +
+	"to upload only the build instead, set it to upload_build_only."
+
+// waitOrCancelReview is what to do when the review in progress blocks the commit and upload_build_only cannot help.
+const waitOrCancelReview = "Run the Step again after the review is complete, or cancel the review in the Google Play Console."
+
+const buildOnlyAlreadyHint = "Google Play is still reviewing an earlier submission of this app, so nothing was committed and the review continues. " +
+	"No 'Track' (track) is set, so the Step uploads only the build already and has nothing to fall back to. " + waitOrCancelReview
+
+// Google Play does not document whether a build can be committed without a release while a review is in progress. That
+// commit is sent with ERROR_IF_IN_REVIEW too, so a refusal leaves the review untouched.
+const buildOnlyRefusedHint = "Google Play is still reviewing an earlier submission of this app and refused the upload of only the build too, so nothing was committed and the review continues. " +
+	waitOrCancelReview
 
 // targetSDKTooLowError is Google Play's refusal of an artifact that targets an API level below its current minimum.
 // The number Google Play appends is the artifact's version code, not an API level.
@@ -290,7 +305,7 @@ func (p *Publisher) executeEdit(service *androidpublisher.Service, configs Confi
 	if configs.DryRun {
 		return p.validateEdit(editsService, configs, appEdit)
 	}
-	return p.commitWithRetries(editsService, configs, appEdit)
+	return p.commitWithRetries(editsService, service, configs, appEdit)
 }
 
 func (p *Publisher) createEdit(editsService *androidpublisher.EditsService, configs Configs) (*androidpublisher.AppEdit, error) {
@@ -342,26 +357,70 @@ func (p *Publisher) validateEdit(editsService *androidpublisher.EditsService, co
 
 // commitWithRetries commits the edit. If Google Play cannot send the changes for review automatically, it commits the
 // same edit once more without sending for review (retry_without_sending_to_review); a refused commit leaves the edit
-// valid. With changes_in_review_behavior set to fail, a commit refused because an earlier submission is in review
-// returns the error with what to do about it.
-func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsService, configs Configs, appEdit *androidpublisher.AppEdit) error {
-	if configs.ChangesInReviewBehavior == changesInReviewFail {
+// valid. A commit refused because an earlier submission is in review returns the error with what to do about it
+// (changes_in_review_behavior: fail), or is followed by an upload of only the build (upload_build_only).
+func (p *Publisher) commitWithRetries(editsService *androidpublisher.EditsService, service *androidpublisher.Service, configs Configs, appEdit *androidpublisher.AppEdit) error {
+	switch configs.ChangesInReviewBehavior {
+	case changesInReviewFail:
 		fmt.Println()
 		p.logger.Printf("A review in progress is not cancelled: the commit fails if Google Play is still reviewing an earlier submission.")
+	case changesInReviewUploadBuildOnly:
+		fmt.Println()
+		p.logger.Printf("A review in progress is not cancelled: only the build is uploaded, without a release, if Google Play is still reviewing an earlier submission.")
 	}
-	err := p.commitEdit(editsService, configs, appEdit, false)
+	changesNotSentForReview := false
+	err := p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
 	if isChangesNotSentForReviewRequired(err) {
 		if !configs.RetryWithoutSendingToReview {
 			return hintedError{err: err, hint: changesNotSentForReviewHint}
 		}
 		p.logger.Warnf("%s", errorutil.FormattedError(err))
 		p.logger.Warnf("Google Play does not send this app's changes for review automatically. Committing again without sending for review; send the changes for review from the Google Play Console once the Step finishes.")
-		err = p.commitEdit(editsService, configs, appEdit, true)
+		changesNotSentForReview = true
+		err = p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
 	}
-	if isChangesAlreadyInReview(err) {
+	if !isChangesAlreadyInReview(err) {
+		return err
+	}
+	if configs.ChangesInReviewBehavior != changesInReviewUploadBuildOnly {
 		return hintedError{err: err, hint: changesAlreadyInReviewHint}
 	}
-	return err
+	return p.commitBuildOnly(editsService, service, configs, changesNotSentForReview, err)
+}
+
+// commitBuildOnly uploads the apps once more, in a new edit that does not touch any track, and commits it, after
+// inReviewErr refused the commit of the edit with the track update. An edit cannot drop its track update, hence the
+// new edit and the second upload; the refused edit was never committed, so its version codes are free. The commit
+// still sends ERROR_IF_IN_REVIEW, so this never cancels the review in progress.
+func (p *Publisher) commitBuildOnly(editsService *androidpublisher.EditsService, service *androidpublisher.Service, configs Configs, changesNotSentForReview bool, inReviewErr error) error {
+	if strings.TrimSpace(configs.Track) == "" {
+		return hintedError{err: inReviewErr, hint: buildOnlyAlreadyHint}
+	}
+
+	p.logger.Warnf("%s", errorutil.FormattedError(inReviewErr))
+	p.logger.Warnf("Google Play is still reviewing an earlier submission of this app. Uploading only the build instead, in a new edit that does not change the %s track.", configs.Track)
+	appEdit, err := p.createEdit(editsService, configs)
+	if err != nil {
+		return err
+	}
+	if _, err := p.uploadArtifacts(configs, service, appEdit); err != nil {
+		return uploadError{err: err}
+	}
+
+	err = p.commitEdit(editsService, configs, appEdit, changesNotSentForReview)
+	if isChangesAlreadyInReview(err) {
+		return hintedError{err: err, hint: buildOnlyRefusedHint}
+	}
+	if err != nil {
+		return err
+	}
+	p.logger.Warnf("Only the build was uploaded because a review is in progress: it is not on the %s track and no release was created. Create the release in the Google Play Console once the review is complete.", configs.Track)
+	return nil
+}
+
+// leavesReviewUntouched reports whether a commit must fail instead of cancelling a review in progress.
+func leavesReviewUntouched(configs Configs) bool {
+	return configs.ChangesInReviewBehavior == changesInReviewFail || configs.ChangesInReviewBehavior == changesInReviewUploadBuildOnly
 }
 
 func (p *Publisher) commitEdit(editsService *androidpublisher.EditsService, configs Configs, appEdit *androidpublisher.AppEdit, changesNotSentForReview bool) error {
@@ -371,7 +430,7 @@ func (p *Publisher) commitEdit(editsService *androidpublisher.EditsService, conf
 	call.ChangesNotSentForReview(changesNotSentForReview)
 	// Also sent on the commit without sending for review: it is not known whether that commit cancels a review in
 	// progress, and failing is safer than cancelling it.
-	if configs.ChangesInReviewBehavior == changesInReviewFail {
+	if leavesReviewUntouched(configs) {
 		call.ChangesInReviewBehavior("ERROR_IF_IN_REVIEW")
 	}
 	if _, err := call.Do(); err != nil {

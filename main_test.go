@@ -150,6 +150,9 @@ type fakePlay struct {
 	validates            int
 	commits              []url.Values
 	trackUpdates         []androidpublisher.Track
+	uploadEdits          []string // the edit of each upload, track update and commit, in order
+	trackUpdateEdits     []string
+	commitEdits          []string
 }
 
 type fakeResponse struct {
@@ -192,26 +195,38 @@ func (f *fakePlay) handle(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 
+	// Edits are named edit-1, edit-2, ... in the order they are inserted. A call on an edit is "<edit><call>", where
+	// call starts with "/" or ":".
+	path, isUpload := strings.CutPrefix(r.URL.Path, "/upload")
+	editID, call := "", ""
+	if onEdit, ok := strings.CutPrefix(path, fakeEditsPath+"/"); ok {
+		if i := strings.IndexAny(onEdit, "/:"); i > 0 {
+			editID, call = onEdit[:i], onEdit[i:]
+		}
+	}
+
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == fakeEditsPath:
 		f.inserts++
-		_, _ = w.Write([]byte(editBody))
-	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/upload"+fakeEditsPath+"/edit-1/"):
+		_, _ = fmt.Fprintf(w, `{"id":"edit-%d"}`, f.inserts)
+	case r.Method == http.MethodPost && isUpload && editID != "":
 		f.uploads++
+		f.uploadEdits = append(f.uploadEdits, editID)
 		if i := f.uploads - 1; i < len(f.uploadResponses) {
 			w.WriteHeader(f.uploadResponses[i].status)
 			_, _ = w.Write([]byte(f.uploadResponses[i].body))
 			return
 		}
 		_, _ = w.Write([]byte(`{"versionCode":42}`))
-	case r.Method == http.MethodGet && r.URL.Path == fakeEditsPath+"/edit-1/tracks":
+	case r.Method == http.MethodGet && !isUpload && call == "/tracks":
 		if f.tracksList != nil {
 			w.WriteHeader(f.tracksList.status)
 			_, _ = w.Write([]byte(f.tracksList.body))
 			return
 		}
 		_, _ = w.Write([]byte(`{"tracks":[{"track":"internal"},{"track":"production"}]}`))
-	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, fakeEditsPath+"/edit-1/tracks/"):
+	case r.Method == http.MethodPut && !isUpload && strings.HasPrefix(call, "/tracks/"):
+		f.trackUpdateEdits = append(f.trackUpdateEdits, editID)
 		body, _ := io.ReadAll(r.Body)
 		var track androidpublisher.Track
 		if err := json.Unmarshal(body, &track); err != nil {
@@ -226,7 +241,7 @@ func (f *fakePlay) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.trackUpdates = append(f.trackUpdates, track)
 		_, _ = w.Write(body)
-	case r.Method == http.MethodPost && r.URL.Path == fakeEditsPath+"/edit-1:validate":
+	case r.Method == http.MethodPost && !isUpload && call == ":validate":
 		f.validates++
 		if i := f.validates - 1; i < len(f.validateResponses) {
 			w.WriteHeader(f.validateResponses[i].status)
@@ -234,7 +249,8 @@ func (f *fakePlay) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(editBody))
-	case r.Method == http.MethodPost && r.URL.Path == fakeEditsPath+"/edit-1:commit":
+	case r.Method == http.MethodPost && !isUpload && call == ":commit":
+		f.commitEdits = append(f.commitEdits, editID)
 		resp := commitOK
 		if i := len(f.commits); i < len(f.commitResponses) {
 			resp = f.commitResponses[i]
@@ -377,7 +393,7 @@ func TestDeployDryRunDoesNotRetryIntoACommitWhenChangesCannotBeSentForReview(t *
 	require.Empty(t, play.commits, "a dry run never commits, not even without sending for review")
 }
 
-func TestDeploySendsChangesInReviewBehaviorOnlyForFail(t *testing.T) {
+func TestDeploySendsChangesInReviewBehaviorOnlyToLeaveAReviewUntouched(t *testing.T) {
 	tests := []struct {
 		name     string
 		behavior string
@@ -386,6 +402,7 @@ func TestDeploySendsChangesInReviewBehaviorOnlyForFail(t *testing.T) {
 		{"default", "", []string{""}},
 		{"cancel_and_resubmit", "cancel_and_resubmit", []string{""}},
 		{"fail", changesInReviewFail, []string{"ERROR_IF_IN_REVIEW"}},
+		{"upload_build_only", changesInReviewUploadBuildOnly, []string{"ERROR_IF_IN_REVIEW"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -439,6 +456,93 @@ func TestDeployKeepsChangesInReviewBehaviorOnTheRetryWithoutSendingToReview(t *t
 	require.Len(t, play.commits, 2)
 	require.Equal(t, "true", play.commits[1].Get("changesNotSentForReview"))
 	require.Equal(t, "ERROR_IF_IN_REVIEW", play.commits[1].Get("changesInReviewBehavior"))
+}
+
+func TestDeployUploadsOnlyTheBuildWhenAReviewIsInProgress(t *testing.T) {
+	play := newFakePlay(t, commitInReview, commitOK)
+	configs := testConfigs(t)
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	require.NoError(t, NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs))
+
+	// The build is uploaded again in a second edit, which gets no track update.
+	require.Equal(t, 2, play.inserts)
+	require.Equal(t, []string{"edit-1", "edit-2"}, play.uploadEdits)
+	require.Equal(t, []string{"edit-1"}, play.trackUpdateEdits)
+	require.Equal(t, []string{"edit-1", "edit-2"}, play.commitEdits)
+	require.Equal(t, "ERROR_IF_IN_REVIEW", play.commits[1].Get("changesInReviewBehavior"), "the upload of only the build must not cancel the review either")
+	require.Equal(t, "false", play.commits[1].Get("changesNotSentForReview"))
+}
+
+func TestDeployFailsWhenTheUploadOfOnlyTheBuildIsRefusedToo(t *testing.T) {
+	play := newFakePlay(t, commitInReview, commitInReview)
+	configs := testConfigs(t)
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	err := NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs)
+
+	require.ErrorContains(t, err, "You already have changes in review.")
+	require.Equal(t, buildOnlyRefusedHint, hint(err))
+	require.Empty(t, failureReason(err), "only an upload error is a failure reason")
+	require.Equal(t, []string{"edit-1", "edit-2"}, play.commitEdits)
+}
+
+func TestDeployReportsAFailureReasonWhenTheSecondUploadFails(t *testing.T) {
+	uploadOK := fakeResponse{status: http.StatusOK, body: `{"versionCode":42}`}
+	play := newFakePlay(t, commitInReview)
+	play.uploadResponses = []fakeResponse{uploadOK, serverError}
+	configs := testConfigs(t)
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	err := NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs)
+
+	require.ErrorContains(t, err, "failed to upload application(s)")
+	require.NotEmpty(t, failureReason(err))
+	require.Equal(t, []string{"edit-1"}, play.commitEdits, "an edit whose upload failed is not committed")
+}
+
+func TestDeployDoesNotFallBackToAnUploadOfOnlyTheBuild(t *testing.T) {
+	tests := []struct {
+		name     string
+		behavior string
+		track    string
+		response fakeResponse
+		wantHint string
+	}{
+		{"fail", changesInReviewFail, "internal", commitInReview, changesAlreadyInReviewHint},
+		{"no track, the deploy uploads only the build already", changesInReviewUploadBuildOnly, "", commitInReview, buildOnlyAlreadyHint},
+		{"another commit error", changesInReviewUploadBuildOnly, "internal", serverError, internalServerErrorHint},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			play := newFakePlay(t, tt.response)
+			configs := testConfigs(t)
+			configs.ChangesInReviewBehavior = tt.behavior
+			configs.Track = tt.track
+
+			err := NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs)
+
+			require.Error(t, err)
+			require.Equal(t, tt.wantHint, hint(err))
+			require.Equal(t, 1, play.inserts)
+			require.Equal(t, 1, play.uploads)
+			require.Len(t, play.commits, 1)
+		})
+	}
+}
+
+func TestDeployRetriesWithoutSendingToReviewThenUploadsOnlyTheBuild(t *testing.T) {
+	play := newFakePlay(t, commitManualReview, commitInReview, commitOK)
+	configs := testConfigs(t)
+	configs.RetryWithoutSendingToReview = true
+	configs.ChangesInReviewBehavior = changesInReviewUploadBuildOnly
+
+	require.NoError(t, NewPublisher(log.NewLogger()).executeEdit(play.service(t), configs))
+
+	require.Equal(t, []string{"edit-1", "edit-1", "edit-2"}, play.commitEdits)
+	require.Equal(t, []string{"edit-1"}, play.trackUpdateEdits)
+	require.Equal(t, "true", play.commits[2].Get("changesNotSentForReview"), "the upload of only the build stays without sending for review")
+	require.Equal(t, "ERROR_IF_IN_REVIEW", play.commits[2].Get("changesInReviewBehavior"))
 }
 
 func TestDeployReportsAFailureReasonOnlyWhenTheUploadFails(t *testing.T) {
